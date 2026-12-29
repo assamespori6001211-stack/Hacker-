@@ -470,7 +470,8 @@ private fun HistoryScreen(state: AssistantState, viewModel: AssistantViewModel, 
                         }
                     }
                 }
-                pendingRename?.let { conversation ->
+                if (pendingRename != null) {
+                    val conversation = pendingRename!!
                     AlertDialog(
                         onDismissRequest = { pendingRename = null },
                         title = { Text("Rename chat") },
