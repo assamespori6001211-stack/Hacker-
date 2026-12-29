@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.MayaJarvis" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#7C5CFF</item>
+        <item name="android:navigationBarColor">#11121A</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:statusBarColor">#11121A</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>
