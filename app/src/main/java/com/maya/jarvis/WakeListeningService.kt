@@ -171,6 +171,7 @@ class WakeListeningService : Service() {
             mayaEnabled && phrase.contains("maya") -> "MAYA"
             jarvisEnabled && phrase.contains("jarvis") -> "JARVIS"
             else -> null
+        }
     }
 
     private fun scheduleRecognition() {
