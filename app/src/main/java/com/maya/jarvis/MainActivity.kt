@@ -3,6 +3,7 @@ package com.maya.jarvis
 import android.Manifest
 import android.content.Intent
 import android.provider.Settings
+import android.provider.ContactsContract
 import android.os.Bundle
 import android.os.Build
 import android.content.pm.PackageManager
@@ -10,6 +11,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -25,7 +27,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -69,6 +70,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
@@ -83,6 +85,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.launch
 import com.maya.jarvis.data.ChatMessage
 import java.util.Locale
 
@@ -90,13 +93,20 @@ class MainActivity : ComponentActivity() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var ttsReady = false
+    internal var voiceChoices by mutableStateOf<List<VoiceChoice>>(emptyList())
+        private set
     var pendingWakeTranscript by mutableStateOf<String?>(null)
         private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingWakeTranscript = intent.getStringExtra(EXTRA_WAKE_TRANSCRIPT)
-        textToSpeech = TextToSpeech(this) { result -> ttsReady = result == TextToSpeech.SUCCESS }
+        textToSpeech = TextToSpeech(this) { result ->
+            ttsReady = result == TextToSpeech.SUCCESS
+            voiceChoices = textToSpeech?.voices.orEmpty()
+                .map { VoiceChoice(it.name, it.name, it.locale.toLanguageTag()) }
+                .sortedBy { it.label.lowercase() }
+        }
         setContent {
             val assistantViewModel: AssistantViewModel = viewModel()
             MayaJarvisApp(assistantViewModel, this)
@@ -155,14 +165,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    fun speak(text: String, language: String, rate: Float) {
+    fun speak(text: String, language: String, rate: Float, volume: Float, voiceId: String?) {
         if (!ttsReady) return
         val locale = if (language == "Auto-detect") Locale.getDefault() else Locale.forLanguageTag(languageLocale(language))
         val result = textToSpeech?.setLanguage(locale)
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) return
+        val selectedVoice: Voice? = textToSpeech?.voices?.firstOrNull { it.name == voiceId }
+        if (selectedVoice != null) textToSpeech?.voice = selectedVoice
         textToSpeech?.setSpeechRate(rate.coerceIn(0.65f, 1.5f))
-        textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "maya-jarvis-reply")
+        val parameters = Bundle().apply {
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0f, 1.5f))
+        }
+        textToSpeech?.speak(text, TextToSpeech.QUEUE_FLUSH, parameters, "maya-jarvis-reply")
     }
+
+    internal data class VoiceChoice(val id: String, val label: String, val language: String)
 
     override fun onDestroy() {
         speechRecognizer?.destroy()
@@ -191,6 +208,8 @@ private enum class Destination(val title: String) {
     HISTORY("History"),
     SETTINGS("Settings")
 }
+
+private data class InstalledApp(val label: String, val packageName: String)
 
 @Composable
 private fun MayaJarvisApp(viewModel: AssistantViewModel, activity: MainActivity) {
@@ -255,7 +274,7 @@ private fun MayaJarvisApp(viewModel: AssistantViewModel, activity: MainActivity)
                 when (destination) {
                     Destination.CHAT -> ChatScreen(state, viewModel, activity)
                     Destination.HISTORY -> HistoryScreen(state, viewModel) { destination = Destination.CHAT }
-                    Destination.SETTINGS -> SettingsScreen(state, viewModel)
+                    Destination.SETTINGS -> SettingsScreen(state, viewModel, activity)
                 }
             }
         }
@@ -293,7 +312,8 @@ private fun ChatScreen(state: AssistantState, viewModel: AssistantViewModel, act
     val lastAnswer = state.messages.lastOrNull()?.takeIf { it.role == "model" }
     LaunchedEffect(lastAnswer?.id, state.speakReplies, state.assistant, state.language, state.speechRate) {
         if (lastAnswer != null && state.speakReplies) {
-            activity.speak(lastAnswer.text, state.language, state.speechRate)
+            val voiceId = if (state.assistant == "MAYA") state.mayaVoiceId else state.jarvisVoiceId
+            activity.speak(lastAnswer.text, state.language, state.speechRate, state.voiceVolume, voiceId)
         }
     }
 
@@ -383,6 +403,11 @@ private fun MessageBubble(message: ChatMessage) {
 private fun HistoryScreen(state: AssistantState, viewModel: AssistantViewModel, openChat: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var pendingDelete by remember { mutableStateOf<String?>(null) }
+    var pendingRename by remember { mutableStateOf<com.maya.jarvis.data.ConversationRecord?>(null) }
+    var renamedTitle by remember { mutableStateOf("") }
+    var exportError by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         OutlinedTextField(
             value = query,
@@ -394,9 +419,30 @@ private fun HistoryScreen(state: AssistantState, viewModel: AssistantViewModel, 
         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (query.isBlank()) "Conversations" else "Matching messages", style = MaterialTheme.typography.titleMedium)
             if (state.conversations.isNotEmpty()) {
-                TextButton(onClick = { pendingDelete = "__all__" }) { Text("Clear all") }
+                Row {
+                    TextButton(onClick = {
+                        scope.launch {
+                            val messages = viewModel.exportHistory()
+                            if (messages.isEmpty()) {
+                                exportError = "There are no chats to export."
+                            } else {
+                                val body = messages.joinToString("\n\n") {
+                                    "${it.assistant} · ${if (it.role == "user") "You" else "Assistant"}\n${it.text}"
+                                }
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "MAYA + JARVIS chat history")
+                                    putExtra(Intent.EXTRA_TEXT, body)
+                                }
+                                context.startActivity(Intent.createChooser(share, "Export chat history"))
+                            }
+                        }
+                    }) { Text("Export") }
+                    TextButton(onClick = { pendingDelete = "__all__" }) { Text("Clear all") }
+                }
             }
         }
+        exportError?.let { NoticeCard(it, true) { exportError = null } }
         val results = if (query.isBlank()) emptyList() else state.searchResults
         if (query.isNotBlank()) {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -411,14 +457,39 @@ private fun HistoryScreen(state: AssistantState, viewModel: AssistantViewModel, 
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(state.conversations, key = { it }) { id ->
+                items(state.conversations, key = { it.id }) { conversation ->
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                         Row(Modifier.fillMaxWidth().padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Chat · ${id.take(8)}", Modifier.weight(1f))
-                            TextButton(onClick = { viewModel.openConversation(id); openChat() }) { Text("Open") }
-                            IconButton(onClick = { pendingDelete = id }) { Icon(Icons.Default.Delete, contentDescription = "Delete chat") }
+                            Text(conversation.title, Modifier.weight(1f), maxLines = 1)
+                            TextButton(onClick = { viewModel.openConversation(conversation.id); openChat() }) { Text("Open") }
+                            TextButton(onClick = {
+                                pendingRename = conversation
+                                renamedTitle = conversation.title
+                            }) { Text("Rename") }
+                            IconButton(onClick = { pendingDelete = conversation.id }) { Icon(Icons.Default.Delete, contentDescription = "Delete chat") }
                         }
                     }
+                }
+                pendingRename?.let { conversation ->
+                    AlertDialog(
+                        onDismissRequest = { pendingRename = null },
+                        title = { Text("Rename chat") },
+                        text = {
+                            OutlinedTextField(
+                                value = renamedTitle,
+                                onValueChange = { renamedTitle = it.take(60) },
+                                label = { Text("Chat name") },
+                                singleLine = true
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                viewModel.renameConversation(conversation.id, renamedTitle)
+                                pendingRename = null
+                            }) { Text("Save") }
+                        },
+                        dismissButton = { TextButton(onClick = { pendingRename = null }) { Text("Cancel") } }
+                    )
                 }
                 if (state.conversations.isEmpty()) item { Text("Your saved conversations will appear here.", Modifier.padding(top = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
@@ -442,7 +513,7 @@ private fun HistoryScreen(state: AssistantState, viewModel: AssistantViewModel, 
 }
 
 @Composable
-private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel) {
+private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel, activity: MainActivity) {
     var showKeyDialog by remember { mutableStateOf(false) }
     var editIndex by remember { mutableStateOf<Int?>(null) }
     var deleteIndex by remember { mutableStateOf<Int?>(null) }
@@ -451,10 +522,17 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
     var expanded by remember { mutableStateOf(false) }
     var languageExpanded by remember { mutableStateOf(false) }
     var keyExpanded by remember { mutableStateOf(false) }
+    var mayaVoiceExpanded by remember { mutableStateOf(false) }
+    var jarvisVoiceExpanded by remember { mutableStateOf(false) }
     var appPickerVisible by remember { mutableStateOf(false) }
     var accessibilityEnabled by remember { mutableStateOf(false) }
     var accessibilityStatus by remember { mutableStateOf<String?>(null) }
     var listeningStatus by remember { mutableStateOf<String?>(null) }
+    var dialNumber by remember { mutableStateOf("") }
+    var messageNumber by remember { mutableStateOf("") }
+    var messageText by remember { mutableStateOf("") }
+    var pendingPhoneAction by remember { mutableStateOf<String?>(null) }
+    var phoneStatus by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val installedApps = remember(context) {
@@ -466,6 +544,20 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
             }
             .distinctBy { it.packageName }
             .sortedBy { it.label.lowercase() }
+    }
+    val contactPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val uri = result.data?.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && uri != null) {
+            context.contentResolver.query(
+                uri,
+                arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) dialNumber = cursor.getString(0).orEmpty()
+            }
+        }
     }
     fun startListeningService() {
         try {
@@ -590,6 +682,38 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
                 }
                 Text("Speech speed: ${"%.1f".format(state.speechRate)}×")
                 Slider(value = state.speechRate, onValueChange = viewModel::chooseSpeechRate, valueRange = 0.65f..1.5f)
+                Text("Voice volume: ${"%.0f".format(state.voiceVolume * 100)}%")
+                Slider(value = state.voiceVolume, onValueChange = viewModel::chooseVoiceVolume, valueRange = 0f..1.5f)
+                Text("MAYA voice")
+                Box {
+                    OutlinedButton(onClick = { mayaVoiceExpanded = true }) {
+                        Text(activity.voiceChoices.firstOrNull { it.id == state.mayaVoiceId }?.label ?: "Device default")
+                    }
+                    DropdownMenu(expanded = mayaVoiceExpanded, onDismissRequest = { mayaVoiceExpanded = false }) {
+                        DropdownMenuItem(text = { Text("Device default") }, onClick = { viewModel.chooseVoice("MAYA", null); mayaVoiceExpanded = false })
+                        activity.voiceChoices.forEach { voice ->
+                            DropdownMenuItem(
+                                text = { Text("${voice.label} · ${voice.language}") },
+                                onClick = { viewModel.chooseVoice("MAYA", voice.id); mayaVoiceExpanded = false }
+                            )
+                        }
+                    }
+                }
+                Text("JARVIS voice")
+                Box {
+                    OutlinedButton(onClick = { jarvisVoiceExpanded = true }) {
+                        Text(activity.voiceChoices.firstOrNull { it.id == state.jarvisVoiceId }?.label ?: "Device default")
+                    }
+                    DropdownMenu(expanded = jarvisVoiceExpanded, onDismissRequest = { jarvisVoiceExpanded = false }) {
+                        DropdownMenuItem(text = { Text("Device default") }, onClick = { viewModel.chooseVoice("JARVIS", null); jarvisVoiceExpanded = false })
+                        activity.voiceChoices.forEach { voice ->
+                            DropdownMenuItem(
+                                text = { Text("${voice.label} · ${voice.language}") },
+                                onClick = { viewModel.chooseVoice("JARVIS", voice.id); jarvisVoiceExpanded = false }
+                            )
+                        }
+                    }
+                }
                 Box {
                     OutlinedButton(onClick = { languageExpanded = true }) { Text("Response language: ${state.language}") }
                     DropdownMenu(expanded = languageExpanded, onDismissRequest = { languageExpanded = false }) {
@@ -598,12 +722,66 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
                         }
                     }
                 }
-                Text("Voice recognition is one turn at a time and may use your device's speech service. Continuous/background wake listening is not enabled.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("One-shot input uses your device speech service. Background wake listening can also be started explicitly below; it keeps a visible Android notification.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        item {
+            SettingsSection("Calls and messages") {
+                Text("These actions open the Android dialer or messaging composer. Review the recipient and confirm again in that app.")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = dialNumber,
+                        onValueChange = { dialNumber = it },
+                        modifier = Modifier.weight(1f),
+                        label = { Text("Contact or phone number") },
+                        singleLine = true
+                    )
+                    OutlinedButton(onClick = {
+                        contactPicker.launch(Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI))
+                    }) { Text("Contacts") }
+                }
+                OutlinedButton(onClick = {
+                    if (dialNumber.isBlank()) phoneStatus = "Choose a contact or enter a phone number."
+                    else pendingPhoneAction = "call"
+                }) { Text("Preview call") }
+                OutlinedTextField(
+                    value = messageNumber,
+                    onValueChange = { messageNumber = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Message recipient") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = messageText,
+                    onValueChange = { messageText = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Message text") },
+                    minLines = 2,
+                    maxLines = 5
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        if (messageNumber.isBlank() || messageText.isBlank()) phoneStatus = "Enter a recipient and message before previewing."
+                        else pendingPhoneAction = "sms"
+                    }) { Text("Preview SMS") }
+                    OutlinedButton(onClick = {
+                        if (messageText.isBlank()) phoneStatus = "Enter message text before previewing."
+                        else pendingPhoneAction = "whatsapp"
+                    }) { Text("Preview WhatsApp") }
+                }
+                phoneStatus?.let { NoticeCard(it, true) { phoneStatus = null } }
             }
         }
         item {
             SettingsSection("Background listening") {
-                Text("Wake names: MAYA and JARVIS")
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("MAYA wake name")
+                    Switch(checked = state.mayaWakeEnabled, onCheckedChange = { viewModel.setWakeNameEnabled("MAYA", it) })
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("JARVIS wake name")
+                    Switch(checked = state.jarvisWakeEnabled, onCheckedChange = { viewModel.setWakeNameEnabled("JARVIS", it) })
+                }
                 Text(
                     "Starts only while this app is open and after you grant microphone and notification permission. Android shows an ongoing notification. This does not start after reboot.",
                     style = MaterialTheme.typography.bodySmall,
@@ -673,8 +851,8 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
         }
         item {
             SettingsSection("Privacy and device access") {
-                Text("MAYA + JARVIS stores chat history locally and sends prompts to Google Gemini using your selected API key. Microphone access is requested only when you tap the microphone.")
-                Text("Accessibility automation, call/SMS actions, wake-word service, reboot controls and backup/export are not included in this build. No background recording or device control runs.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Chat history stays in the local database. Prompts are sent to Gemini only for responses. Microphone access is used for one-shot input or the explicit foreground listening service, with a persistent notification.")
+                Text("Calls and messages open Android composers for final review. Accessibility controls require manual approval in Android Settings. Android does not permit ordinary apps to power off/restart the device or turn the screen back on. Call answering/rejection, backup/restore and automatic reboot resume are not available here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         item {
@@ -708,31 +886,6 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
                         singleLine = true
                     )
                 }
-                if (appPickerVisible) {
-                    AlertDialog(
-                        onDismissRequest = { appPickerVisible = false },
-                        title = { Text("Open installed app") },
-                        text = {
-                            LazyColumn {
-                                items(installedApps, key = { it.packageName }) { app ->
-                                    TextButton(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        onClick = {
-                                            val launchIntent = context.packageManager.getLaunchIntentForPackage(app.packageName)
-                                            if (launchIntent == null) {
-                                                accessibilityStatus = "Could not open ${app.label}."
-                                            } else {
-                                                context.startActivity(launchIntent)
-                                            }
-                                            appPickerVisible = false
-                                        }
-                                    ) { Text(app.label, Modifier.fillMaxWidth()) }
-                                }
-                            }
-                        },
-                        confirmButton = { TextButton(onClick = { appPickerVisible = false }) { Text("Close") } }
-                    )
-                }
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -744,7 +897,74 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
         )
     }
 
-    private data class InstalledApp(val label: String, val packageName: String)
+    if (appPickerVisible) {
+        AlertDialog(
+            onDismissRequest = { appPickerVisible = false },
+            title = { Text("Open installed app") },
+            text = {
+                LazyColumn {
+                    items(installedApps, key = { it.packageName }) { app ->
+                        TextButton(
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                val launchIntent = context.packageManager.getLaunchIntentForPackage(app.packageName)
+                                if (launchIntent == null) accessibilityStatus = "Could not open ${app.label}."
+                                else context.startActivity(launchIntent)
+                                appPickerVisible = false
+                            }
+                        ) { Text(app.label, Modifier.fillMaxWidth()) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { appPickerVisible = false }) { Text("Close") } }
+        )
+    }
+
+    pendingPhoneAction?.let { action ->
+        val title = when (action) {
+            "call" -> "Open dialer?"
+            "sms" -> "Review and send SMS?"
+            else -> "Continue to WhatsApp?"
+        }
+        val details = when (action) {
+            "call" -> "The Android dialer will open with ${dialNumber.trim()}. You must tap Call there."
+            "sms" -> "To: ${messageNumber.trim()}\n\n${messageText.trim()}\n\nThe messaging app opens next; tap Send there to send."
+            else -> "Your message will be passed to WhatsApp's composer. Review it and tap Send there."
+        }
+        AlertDialog(
+            onDismissRequest = { pendingPhoneAction = null },
+            title = { Text(title) },
+            text = { Text(details) },
+            confirmButton = {
+                TextButton(onClick = {
+                    try {
+                        when (action) {
+                            "call" -> context.startActivity(
+                                Intent(Intent.ACTION_DIAL, android.net.Uri.parse("tel:${android.net.Uri.encode(dialNumber.trim())}"))
+                            )
+                            "sms" -> context.startActivity(
+                                Intent(Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:${android.net.Uri.encode(messageNumber.trim())}"))
+                                    .putExtra("sms_body", messageText.trim())
+                            )
+                            else -> context.startActivity(
+                                Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, messageText.trim())
+                                    setPackage("com.whatsapp")
+                                }
+                            )
+                        }
+                        phoneStatus = "The selected Android app opened. Review the recipient and confirm sending there."
+                    } catch (exception: android.content.ActivityNotFoundException) {
+                        phoneStatus = if (action == "whatsapp") "WhatsApp is not installed." else "No compatible Android app is available."
+                    }
+                    pendingPhoneAction = null
+                }) { Text("Continue") }
+            },
+            dismissButton = { TextButton(onClick = { pendingPhoneAction = null }) { Text("Cancel") } }
+        )
+    }
+
     deleteIndex?.let { index ->
         AlertDialog(
             onDismissRequest = { deleteIndex = null },
