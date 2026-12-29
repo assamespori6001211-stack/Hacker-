@@ -470,31 +470,31 @@ private fun HistoryScreen(state: AssistantState, viewModel: AssistantViewModel, 
                         }
                     }
                 }
-                if (pendingRename != null) {
-                    val conversation = pendingRename!!
-                    AlertDialog(
-                        onDismissRequest = { pendingRename = null },
-                        title = { Text("Rename chat") },
-                        text = {
-                            OutlinedTextField(
-                                value = renamedTitle,
-                                onValueChange = { renamedTitle = it.take(60) },
-                                label = { Text("Chat name") },
-                                singleLine = true
-                            )
-                        },
-                        confirmButton = {
-                            TextButton(onClick = {
-                                viewModel.renameConversation(conversation.id, renamedTitle)
-                                pendingRename = null
-                            }) { Text("Save") }
-                        },
-                        dismissButton = { TextButton(onClick = { pendingRename = null }) { Text("Cancel") } }
-                    )
-                }
                 if (state.conversations.isEmpty()) item { Text("Your saved conversations will appear here.", Modifier.padding(top = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
+    }
+    if (pendingRename != null) {
+        val conversation = pendingRename!!
+        AlertDialog(
+            onDismissRequest = { pendingRename = null },
+            title = { Text("Rename chat") },
+            text = {
+                OutlinedTextField(
+                    value = renamedTitle,
+                    onValueChange = { renamedTitle = it.take(60) },
+                    label = { Text("Chat name") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.renameConversation(conversation.id, renamedTitle)
+                    pendingRename = null
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { pendingRename = null }) { Text("Cancel") } }
+        )
     }
     if (pendingDelete != null) {
         val deleteAll = pendingDelete == "__all__"
