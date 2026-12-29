@@ -1,4 +1,5 @@
 <resources>
+    <string name="accessibility_service_description">Allows MAYA + JARVIS to perform screen gestures and interact with the focused control only after you enable this service in Android Accessibility settings.</string>
     <style name="Theme.MayaJarvis" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#7C5CFF</item>

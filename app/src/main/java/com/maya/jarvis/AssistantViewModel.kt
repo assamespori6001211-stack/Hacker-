@@ -33,7 +33,7 @@ data class AssistantState(
     val busy: Boolean = false,
     val status: String? = null,
     val error: String? = null,
-    val conversationId: String = UUID.randomUUID().toString()
+    val conversationId: String
 )
 
 class AssistantViewModel(application: Application) : AndroidViewModel(application) {
@@ -51,12 +51,14 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             speechRate = preferences.getFloat("speechRate", 1f),
             speakReplies = preferences.getBoolean("speakReplies", true),
             darkTheme = preferences.getBoolean("darkTheme", true),
-            selectedKeySlot = preferences.getInt("selectedKeySlot", 0)
+            selectedKeySlot = preferences.getInt("selectedKeySlot", 0),
+            conversationId = preferences.getString("activeConversationId", null) ?: UUID.randomUUID().toString()
         )
     )
     val state: StateFlow<AssistantState> = mutableState.asStateFlow()
 
     init {
+        preferences.edit().putString("activeConversationId", mutableState.value.conversationId).apply()
         refreshKeys()
         observeCurrentConversation()
         viewModelScope.launch {
@@ -216,13 +218,16 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openConversation(id: String) {
+        preferences.edit().putString("activeConversationId", id).apply()
         mutableState.value = mutableState.value.copy(conversationId = id, error = null)
         observeCurrentConversation()
     }
 
     fun newConversation() {
+        val id = UUID.randomUUID().toString()
+        preferences.edit().putString("activeConversationId", id).apply()
         mutableState.value = mutableState.value.copy(
-            conversationId = UUID.randomUUID().toString(),
+            conversationId = id,
             messages = emptyList(),
             error = null
         )

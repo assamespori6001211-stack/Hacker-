@@ -2,7 +2,10 @@ package com.maya.jarvis
 
 import android.Manifest
 import android.content.Intent
+import android.provider.Settings
 import android.os.Bundle
+import android.os.Build
+import android.content.pm.PackageManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -67,6 +70,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -75,6 +79,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.core.content.ContextCompat
 import com.maya.jarvis.data.ChatMessage
 import java.util.Locale
 
@@ -82,14 +90,27 @@ class MainActivity : ComponentActivity() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var ttsReady = false
+    var pendingWakeTranscript by mutableStateOf<String?>(null)
+        private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingWakeTranscript = intent.getStringExtra(EXTRA_WAKE_TRANSCRIPT)
         textToSpeech = TextToSpeech(this) { result -> ttsReady = result == TextToSpeech.SUCCESS }
         setContent {
             val assistantViewModel: AssistantViewModel = viewModel()
             MayaJarvisApp(assistantViewModel, this)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingWakeTranscript = intent.getStringExtra(EXTRA_WAKE_TRANSCRIPT)
+    }
+
+    fun clearWakeTranscript() {
+        pendingWakeTranscript = null
     }
 
     fun listen(language: String, onResult: (String) -> Unit, onFailure: (String) -> Unit) {
@@ -158,6 +179,10 @@ class MainActivity : ComponentActivity() {
         "Maithili" -> "mai-IN"
         "Assamese" -> "as-IN"
         else -> "en-US"
+    }
+
+    companion object {
+        const val EXTRA_WAKE_TRANSCRIPT = "wake_transcript"
     }
 }
 
@@ -254,6 +279,13 @@ private fun PersonaPicker(selected: String, onSelect: (String) -> Unit) {
 private fun ChatScreen(state: AssistantState, viewModel: AssistantViewModel, activity: MainActivity) {
     var draft by remember { mutableStateOf("") }
     var voiceError by remember { mutableStateOf<String?>(null) }
+    val wakeTranscript = activity.pendingWakeTranscript
+    LaunchedEffect(wakeTranscript) {
+        if (!wakeTranscript.isNullOrBlank()) {
+            draft = wakeTranscript
+            activity.clearWakeTranscript()
+        }
+    }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) activity.listen(state.language, { draft = it }, { voiceError = it })
         else voiceError = "Microphone permission was denied. Enable it in Android Settings to use voice input."
@@ -419,6 +451,67 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
     var expanded by remember { mutableStateOf(false) }
     var languageExpanded by remember { mutableStateOf(false) }
     var keyExpanded by remember { mutableStateOf(false) }
+    var appPickerVisible by remember { mutableStateOf(false) }
+    var accessibilityEnabled by remember { mutableStateOf(false) }
+    var accessibilityStatus by remember { mutableStateOf<String?>(null) }
+    var listeningStatus by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val installedApps = remember(context) {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        context.packageManager.queryIntentActivities(launcher, 0)
+            .mapNotNull { info ->
+                val activityInfo = info.activityInfo ?: return@mapNotNull null
+                InstalledApp(info.loadLabel(context.packageManager).toString(), activityInfo.packageName)
+            }
+            .distinctBy { it.packageName }
+            .sortedBy { it.label.lowercase() }
+    }
+    fun startListeningService() {
+        try {
+            ContextCompat.startForegroundService(context, Intent(context, WakeListeningService::class.java))
+            listeningStatus = "Listening started with a visible foreground notification."
+        } catch (exception: IllegalStateException) {
+            listeningStatus = "Android did not allow the listening service to start: ${exception.message}"
+        }
+    }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startListeningService()
+        else listeningStatus = "Notification permission is required for the visible listening service."
+    }
+    val microphonePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) {
+            listeningStatus = "Microphone permission is required to listen."
+        } else if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startListeningService()
+        }
+    }
+    fun requestListeningStart() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startListeningService()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, context) {
+        val refresh = { accessibilityEnabled = MayaAccessibilityService.isEnabled(context) }
+        refresh()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refresh()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -509,6 +602,76 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
             }
         }
         item {
+            SettingsSection("Background listening") {
+                Text("Wake names: MAYA and JARVIS")
+                Text(
+                    "Starts only while this app is open and after you grant microphone and notification permission. Android shows an ongoing notification. This does not start after reboot.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = ::requestListeningStart) { Text("Start listening") }
+                    OutlinedButton(onClick = {
+                        context.stopService(Intent(context, WakeListeningService::class.java))
+                        listeningStatus = "Background listening stopped."
+                    }) { Text("Stop") }
+                }
+                listeningStatus?.let { Text(it, color = MaterialTheme.colorScheme.secondary) }
+            }
+        }
+        item {
+            SettingsSection("Installed apps") {
+                Text("Open an installed app. Cross-app screen interaction requires the accessibility service below.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                OutlinedButton(onClick = { appPickerVisible = true }) { Text("Choose installed app") }
+            }
+        }
+        item {
+            SettingsSection("Accessibility and virtual mouse") {
+                Text(
+                    if (accessibilityEnabled) "Accessibility service is enabled."
+                    else "Accessibility service is off. Android requires you to enable it manually."
+                )
+                if (!accessibilityEnabled) {
+                    Button(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }) { Text("Open Android Accessibility settings") }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            accessibilityStatus = if (MayaAccessibilityService.startFloatingControls()) {
+                                "Floating cursor controls started. Use Close on the floating panel to stop."
+                            } else {
+                                "Could not start the controls. Re-open Accessibility settings and check that the service is enabled."
+                            }
+                        }) { Text("Start floating mouse") }
+                        OutlinedButton(onClick = {
+                            MayaAccessibilityService.stopFloatingControls()
+                            accessibilityStatus = "Floating controls stopped."
+                        }) { Text("Stop") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            accessibilityStatus = if (MayaAccessibilityService.goBack()) "Back action performed." else "Back action is unavailable."
+                        }) { Text("Back") }
+                        OutlinedButton(onClick = {
+                            accessibilityStatus = if (MayaAccessibilityService.goHome()) "Home action performed." else "Home action is unavailable."
+                        }) { Text("Home") }
+                        if (android.os.Build.VERSION.SDK_INT >= 28) {
+                            OutlinedButton(onClick = {
+                                accessibilityStatus = if (MayaAccessibilityService.lockScreen()) "Screen locked." else "Lock screen action is unavailable."
+                            }) { Text("Lock screen") }
+                        }
+                    }
+                }
+                accessibilityStatus?.let { Text(it, color = MaterialTheme.colorScheme.secondary) }
+                Text(
+                    "When enabled, Android grants this service access to screen content and gestures in other apps. It runs only after your explicit system-level approval. Power-off, restart and screen-on remain blocked by Android.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        item {
             SettingsSection("Privacy and device access") {
                 Text("MAYA + JARVIS stores chat history locally and sends prompts to Google Gemini using your selected API key. Microphone access is requested only when you tap the microphone.")
                 Text("Accessibility automation, call/SMS actions, wake-word service, reboot controls and backup/export are not included in this build. No background recording or device control runs.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -545,6 +708,31 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
                         singleLine = true
                     )
                 }
+                if (appPickerVisible) {
+                    AlertDialog(
+                        onDismissRequest = { appPickerVisible = false },
+                        title = { Text("Open installed app") },
+                        text = {
+                            LazyColumn {
+                                items(installedApps, key = { it.packageName }) { app ->
+                                    TextButton(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        onClick = {
+                                            val launchIntent = context.packageManager.getLaunchIntentForPackage(app.packageName)
+                                            if (launchIntent == null) {
+                                                accessibilityStatus = "Could not open ${app.label}."
+                                            } else {
+                                                context.startActivity(launchIntent)
+                                            }
+                                            appPickerVisible = false
+                                        }
+                                    ) { Text(app.label, Modifier.fillMaxWidth()) }
+                                }
+                            }
+                        },
+                        confirmButton = { TextButton(onClick = { appPickerVisible = false }) { Text("Close") } }
+                    )
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -555,6 +743,8 @@ private fun SettingsScreen(state: AssistantState, viewModel: AssistantViewModel)
             dismissButton = { TextButton(onClick = { showKeyDialog = false }) { Text("Cancel") } }
         )
     }
+
+    private data class InstalledApp(val label: String, val packageName: String)
     deleteIndex?.let { index ->
         AlertDialog(
             onDismissRequest = { deleteIndex = null },
